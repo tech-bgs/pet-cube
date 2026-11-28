@@ -1,0 +1,336 @@
+// PetVoice — 반려동물 이름을 부르면 보드 속 아이가 반응하는 작은 맥 앱.
+//
+// 하는 일
+//  - 맥 마이크로 계속 듣다가(Apple 음성 인식, 이 맥 안에서만 처리) 이름이 들리면 바로 반응한다.
+//  - "손", "앉아", "산책 가자", "보고 싶어" 같은 명령어가 들리면 보드에 신호를 보낸다.
+//  - 조용하면 앉고, 더 조용하면 눕는다. 앉거나 누워 있을 때 부르면 먼저 일어난다.
+//  - 산책·보고 싶어는 맥 화면에 아이를 띄운다(PetShow).
+//
+// 설정: 앱 옆의 petvoice.json (없으면 기본값)
+//   { "names": ["희동", "히동", "이동아"],   ← 이름과, 자주 잘못 알아듣는 비슷한 말
+//     "media": "/Users/나/pet-cube/mac",    ← PetShow, walk_alpha.mov, greet_alpha.mov 가 있는 폴더
+//     "sitAfter": 40, "sleepAfter": 120 }    ← 조용하면 앉기·잠들기까지 걸리는 초
+//
+// 만들기·실행: ./build_petvoice.sh  → PetVoice.app 이 생기고 켜진다
+// 주의: 모니펫 앱과 동시에 켜지 마세요 (보드 연결을 서로 차지해요).
+
+import AppKit
+import AVFoundation
+import Speech
+
+// MARK: 설정
+
+struct Config: Decodable {
+    var names: [String] = ["희동", "히동", "이동아"]
+    var media: String = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("pet-cube/mac").path
+    var sitAfter: Double = 40
+    var sleepAfter: Double = 120
+}
+
+func loadConfig() -> Config {
+    let appDir = Bundle.main.bundleURL.deletingLastPathComponent()
+    for dir in [appDir, URL(fileURLWithPath: FileManager.default.currentDirectoryPath)] {
+        let url = dir.appendingPathComponent("petvoice.json")
+        if let data = try? Data(contentsOf: url), let c = try? JSONDecoder().decode(Config.self, from: data) {
+            log("설정 읽음: \(url.path)")
+            return c
+        }
+    }
+    return Config()
+}
+
+func log(_ s: String) {
+    let t = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+    print("[\(t)] \(s)")
+    fflush(stdout)
+}
+
+// MARK: 보드 연결 (USB 시리얼)
+
+final class Board {
+    private var fd: Int32 = -1
+
+    func send(_ line: String) {
+        if fd < 0 { connect() }
+        guard fd >= 0 else { log("보드가 연결돼 있지 않아요"); return }
+        let bytes = Array((line + "\n").utf8)
+        if bytes.withUnsafeBufferPointer({ Darwin.write(fd, $0.baseAddress, $0.count) }) < 0 {
+            close(fd); fd = -1
+            connect()
+            if fd >= 0 { _ = bytes.withUnsafeBufferPointer { Darwin.write(fd, $0.baseAddress, $0.count) } }
+        }
+        log("→ 보드: \(line)")
+    }
+
+    private func connect() {
+        let ports = (try? FileManager.default.contentsOfDirectory(atPath: "/dev"))?
+            .filter { $0.hasPrefix("cu.usbmodem") }.sorted() ?? []
+        guard let port = ports.first else { return }
+        let f = Darwin.open("/dev/" + port, O_RDWR | O_NOCTTY | O_NONBLOCK)
+        guard f >= 0 else { return }
+        var t = termios()
+        tcgetattr(f, &t)
+        cfmakeraw(&t)
+        cfsetspeed(&t, speed_t(B115200))
+        tcsetattr(f, TCSANOW, &t)
+        fd = f
+        log("보드 연결: /dev/\(port)")
+    }
+}
+
+// MARK: 반려동물 행동
+
+enum Posture { case standing, sitting, sleeping }
+
+/// 보드 자리 이름 (board/tools/build_pack.py 와 같다)
+enum Slot {
+    static let standing = "idle_01_loop", sitDown = "perfect_day_01", sitting = "relaxing_01_loop"
+    static let standUp = "perfect_day_02", lieDown = "relaxing_couch_in", sleeping = "sleeping_loop"
+    static let wakeUp = "calendar_in", walkIn = "startup", walkOut = "break_start", runToMe = "day_planned"
+    static let tilt = "listening_in", paw = "thumbs_up", lieFlat = "blush", jump = "trophy", greet = "wow"
+    static let empty = "square"
+}
+
+final class Pet {
+    let board = Board()
+    let cfg: Config
+    var posture = Posture.standing
+    var lastActivity = Date()
+    var standingAt = Date.distantPast   // 일어서는 장면이 끝나는 시각
+    var outing = false                  // 맥 화면에 나가 있는 중
+
+    init(cfg: Config) {
+        self.cfg = cfg
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.tick() }
+        board.send("S")  // 서 있기로 시작
+    }
+
+    /// 조용하면 앉고, 더 조용하면 일어나서 한 바퀴 돌고 눕는다.
+    func tick() {
+        guard !outing else { lastActivity = Date(); return }
+        let quiet = Date().timeIntervalSince(lastActivity)
+        if posture == .standing, quiet >= cfg.sitAfter {
+            posture = .sitting
+            board.send("\(Slot.sitDown)>\(Slot.sitting)")
+        } else if posture == .sitting, quiet >= cfg.sleepAfter {
+            posture = .sleeping
+            board.send("\(Slot.standUp)>\(Slot.standing)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [self] in
+                if posture == .sleeping { board.send("\(Slot.lieDown)>\(Slot.sleeping)") }
+            }
+        }
+    }
+
+    /// 앉아 있거나 자고 있으면 먼저 일어선 다음 할 일을 한다.
+    func standThen(_ action: @escaping () -> Void) {
+        lastActivity = Date()
+        var wait = standingAt.timeIntervalSinceNow
+        switch posture {
+        case .standing:
+            if wait <= 0 { action(); return }
+        case .sitting:
+            board.send("\(Slot.standUp)>\(Slot.standing)"); wait = 1.4
+        case .sleeping:
+            board.send("\(Slot.wakeUp)>\(Slot.standing)"); wait = 4.0
+        }
+        posture = .standing
+        standingAt = Date().addingTimeInterval(wait)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [self] in lastActivity = Date(); action() }
+    }
+
+    /// 이름이 들린 순간(말이 끝나기 전) 바로: 서 있으면 갸웃, 앉아 있거나 자고 있으면 일어나기 시작.
+    func heardName() {
+        guard !outing else { return }
+        lastActivity = Date()
+        if posture == .standing {
+            if standingAt.timeIntervalSinceNow <= 0 { board.send("\(Slot.tilt)>\(Slot.standing)") }
+        } else {
+            standThen {}
+        }
+    }
+
+    /// 이름 뒤에 온 말을 처리한다. rest가 비어 있으면 이름만 부른 것.
+    func command(_ rest: String) {
+        let t = rest.replacingOccurrences(of: " ", with: "")
+        func has(_ w: [String]) -> Bool { w.contains { t.contains($0) } }
+        lastActivity = Date()
+        if outing { log("맥 화면에 나가 있어서 무시"); return }
+        log("명령: \(t.isEmpty ? "(이름만)" : t)")
+        if has(["산책"]) { standThen { self.goOut() }; return }
+        if has(["보고싶", "보구싶", "보고파", "보고십"]) { standThen { self.missYou() }; return }
+        if has(["앉아"]) {
+            if posture == .sitting { return }
+            standThen { self.posture = .sitting; self.board.send("\(Slot.sitDown)>\(Slot.sitting)") }
+            return
+        }
+        if has(["자자", "잘자", "자러", "코자"]) {
+            if posture == .sleeping { return }
+            standThen { self.posture = .sleeping; self.board.send("\(Slot.lieDown)>\(Slot.sleeping)") }
+            return
+        }
+        let slot: String
+        if has(["손"]) { slot = Slot.paw }
+        else if has(["엎드려", "엎드리"]) { slot = Slot.lieFlat }
+        else if has(["점프", "뛰어"]) { slot = Slot.jump }
+        else if t.isEmpty || has(["예쁘", "이쁘", "착하", "잘했", "귀여", "사랑", "이리와", "와봐"]) { slot = Slot.greet }
+        else { slot = Slot.tilt }  // 모르는 말: 고개만 갸웃
+        standThen { self.board.send("\(slot)>\(Slot.standing)") }
+    }
+
+    /// 산책: 보드에서 걸어 나가고 → 맥 화면을 가로질러 걷고 → 보드로 걸어 들어온다.
+    func goOut() {
+        guard !outing else { return }
+        outing = true
+        board.send("\(Slot.walkOut)>\(Slot.empty)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [self] in
+            show(["walk_alpha.mov", "0.35", "160"])
+        }
+    }
+
+    /// 보고 싶어: 멀리서 달려와 보드 밖으로 뛰어들고 → 맥 화면에서 튀어나와 반가워하고 → 돌아온다.
+    func missYou() {
+        guard !outing else { return }
+        outing = true
+        board.send("\(Slot.runToMe)>\(Slot.empty)")
+        // 보드 반응 0.7초 + 달려오기 4초 뒤, 보드 밖으로 튀어나가는 순간에 맞춘다
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.2) { [self] in
+            show(["greet_alpha.mov", "greet", "10.8"])
+        }
+    }
+
+    private func show(_ args: [String]) {
+        let dir = URL(fileURLWithPath: cfg.media)
+        let p = Process()
+        p.executableURL = dir.appendingPathComponent("PetShow")
+        p.arguments = [dir.appendingPathComponent(args[0]).path] + args.dropFirst()
+        p.terminationHandler = { _ in
+            DispatchQueue.main.async { [self] in
+                outing = false
+                lastActivity = Date()
+                board.send("\(Slot.walkIn)>\(Slot.standing)")  // 보드로 다시 걸어 들어온다
+            }
+        }
+        do { try p.run() } catch {
+            log("맥 화면 보여 주기 실패: \(error.localizedDescription) (\(p.executableURL!.path))")
+            outing = false
+            board.send("\(Slot.walkIn)>\(Slot.standing)")
+        }
+    }
+}
+
+// MARK: 듣기 (Apple 음성 인식, 이 맥 안에서만)
+
+final class Ears {
+    let pet: Pet
+    let names: [String]
+    let engine = AVAudioEngine()
+    let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ko-KR"))
+    var request: SFSpeechAudioBufferRecognitionRequest?
+    var task: SFSpeechRecognitionTask?
+    var run = 0
+    var nameReacted = false
+    var fired = false           // 이번 말에서 이미 실행했으면 같은 말로 다시 실행하지 않는다
+    var settle: DispatchWorkItem?
+
+    static let commandWords = ["손", "앉아", "엎드려", "엎드리", "점프", "뛰어", "자자", "잘자", "코자", "산책",
+                               "보고싶", "보구싶", "보고파", "예쁘", "이쁘", "착하", "잘했", "귀여", "사랑", "이리와", "와봐"]
+
+    init(pet: Pet, names: [String]) {
+        self.pet = pet
+        self.names = names
+    }
+
+    func start() {
+        SFSpeechRecognizer.requestAuthorization { auth in
+            DispatchQueue.main.async {
+                guard auth == .authorized else { log("음성 인식 권한이 없어요 (시스템 설정 → 개인정보 보호 → 음성 인식)"); return }
+                AVCaptureDevice.requestAccess(for: .audio) { ok in
+                    DispatchQueue.main.async {
+                        guard ok else { log("마이크 권한이 없어요"); return }
+                        self.startEngine()
+                    }
+                }
+            }
+        }
+    }
+
+    private func startEngine() {
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
+            self?.request?.append(buf)
+        }
+        do { try engine.start() } catch { log("마이크 시작 실패: \(error)"); return }
+        log("듣는 중: \"\(names.first ?? "")\" 하고 불러 주세요")
+        restart()
+        // 음성 인식은 한 번에 오래 못 들어서 50초마다 새로 시작한다
+        Timer.scheduledTimer(withTimeInterval: 50, repeats: true) { [weak self] _ in self?.restart() }
+    }
+
+    func restart() {
+        request?.endAudio()
+        task?.cancel()
+        run += 1
+        nameReacted = false
+        fired = false
+        guard let recognizer, recognizer.isAvailable else { return }
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition  // 소리가 맥 밖으로 나가지 않게
+        req.shouldReportPartialResults = true
+        req.contextualStrings = names
+        request = req
+        let thisRun = run
+        task = recognizer.recognitionTask(with: req) { [weak self] result, error in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                guard self.run == thisRun else { return }
+                if let result { self.heard(result.transcriptions.prefix(3).map(\.formattedString)) }
+                if error != nil || result?.isFinal == true { self.restart() }
+            }
+        }
+    }
+
+    /// 지금까지 들린 말(바뀌는 중인 추측들). 이름이 들어 있으면 반응한다.
+    func heard(_ alts: [String]) {
+        guard !fired else { return }
+        for text in alts {
+            guard let r = names.compactMap({ text.range(of: $0) }).min(by: { $0.lowerBound < $1.lowerBound }) else { continue }
+            var rest = String(text[r.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?~"))
+            if let f = rest.first, "아야이가".contains(f) { rest.removeFirst() }  // "희동아"의 "아"
+            rest = rest.trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?~"))
+            if !nameReacted { nameReacted = true; log("이름 들림"); pet.heardName() }
+            let compact = rest.replacingOccurrences(of: " ", with: "")
+            let known = Self.commandWords.contains { compact.contains($0) }
+            settle?.cancel()
+            let fire = DispatchWorkItem { [weak self] in
+                guard let self, !self.fired else { return }
+                self.fired = true
+                self.pet.command(rest)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.restart() }
+            }
+            settle = fire
+            // 명령어가 이미 들렸으면 바로, 아니면 말이 끝나길 0.9초 기다린다
+            DispatchQueue.main.asyncAfter(deadline: .now() + (known ? 0.15 : 0.9), execute: fire)
+            return
+        }
+    }
+}
+
+// MARK: 시작
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let cfg = loadConfig()
+let pet = Pet(cfg: cfg)
+let ears = Ears(pet: pet, names: cfg.names)
+ears.start()
+
+// 시험용: PETVOICE_DEV=1 로 켜면, 알림 "petvoice.say"로 보낸 글자를 이름 뒤에 한 말처럼 처리한다.
+if ProcessInfo.processInfo.environment["PETVOICE_DEV"] == "1" {
+    DistributedNotificationCenter.default().addObserver(forName: .init("petvoice.say"), object: nil, queue: .main) { n in
+        if let s = n.object as? String { log("(시험) \(s)"); pet.command(s) }
+    }
+    log("시험 모드")
+}
+
+app.run()

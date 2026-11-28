@@ -1,0 +1,13 @@
+# 만든 장면·영상은 올리지 않는다 (각자 반려동물 사진·영상)
+clips/
+*.mp4
+*.mov
+*.png
+*_assets.bin
+*_idle_preview.gif
+mac/subject_mask
+mac/PetShow
+__pycache__/
+.DS_Store
+mac/PetVoice.app/
+mac/petvoice.json

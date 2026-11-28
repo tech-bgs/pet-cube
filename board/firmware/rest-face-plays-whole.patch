@@ -1,0 +1,13 @@
+diff --git a/firmware/main/taby_idle_eyes.c b/firmware/main/taby_idle_eyes.c
+index 153ee41..f1dd88d 100644
+--- a/firmware/main/taby_idle_eyes.c
++++ b/firmware/main/taby_idle_eyes.c
+@@ -13,7 +13,7 @@ static const char *TAG = "taby_idle_eyes";
+ #define PREFS_NAMESPACE "taby_display"
+ #define EYE_MOTION_KEY "eye_motion"
+ /* The clip idle shows. taby_eye_motion.h's frame plan was cut from it. */
+-#define REST_FACE_ID "idle_01_loop"
++#define REST_FACE_ID "rest_face_plays_as_drawn" /* 쉬는 얼굴 영상을 처음부터 끝까지 그대로 재생 */
+ 
+ static bool s_loaded = false;
+ static taby_eye_motion_t s_mode = TABY_EYE_MOTION_DEFAULT;
