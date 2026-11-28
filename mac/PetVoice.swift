@@ -65,6 +65,11 @@ final class Board {
     private(set) var port: String?   // 연결된 포트 (메뉴에 보여 준다)
 
     func send(_ line: String) {
+        // USB 선을 다시 꽂으면 포트 이름이 바뀐다 (예: usbmodem1101 → usbmodem2101). 예전 포트는 버리고 새로 찾는다.
+        if fd >= 0, let p = port, !FileManager.default.fileExists(atPath: "/dev/" + p) {
+            close(fd); fd = -1; port = nil
+            log("보드 포트가 사라져서 다시 찾아요")
+        }
         if fd < 0 { connect() }
         guard fd >= 0 else { log("보드가 연결돼 있지 않아요"); return }
         let bytes = Array((line + "\n").utf8)
@@ -235,21 +240,45 @@ final class Pet {
 
 // MARK: 듣기 (Apple 음성 인식, 이 맥 안에서만)
 
+/// 음성 인식 한 번(한 덩어리의 말). 새로 듣기를 시작해도 이전 것은 늦게 나오는 결과를 끝까지 내놓는다.
+final class Listen {
+    let id: Int
+    let request = SFSpeechAudioBufferRecognitionRequest()
+    var task: SFSpeechRecognitionTask?
+    let startedAt = Date()
+    var gotResult = false
+    var lastBest = ""
+    var lastChangeAt = Date()   // 결과 내용이 마지막으로 바뀐 시각
+    var nameSeen = false        // 이 말에서 이름이 들렸다
+    var used = false            // 이 말로 이미 명령을 했다 (같은 말로 두 번 하지 않는다)
+    init(id: Int) { self.id = id }
+}
+
 final class Ears {
     let pet: Pet
     let names: [String]
     let engine = AVAudioEngine()
     let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ko-KR"))
-    var request: SFSpeechAudioBufferRecognitionRequest?
-    var task: SFSpeechRecognitionTask?
-    var run = 0
-    var nameReacted = false
-    var fired = false           // 이번 말에서 이미 실행했으면 같은 말로 다시 실행하지 않는다
-    var settle: DispatchWorkItem?
+    var current: Listen?
+    var finishing: [Listen] = []   // 새로 듣기 뒤에도 늦은 결과를 기다리는 이전 것들
+    var nextId = 0
     var state = "준비 중…" { didSet { onChange?() } }   // 메뉴에 보여 줄 상태
     var lastHeard = ""                                   // 마지막에 알아들은 말 (이름을 잘 못 알아들을 때 보기)
     var paused = false
     var onChange: (() -> Void)?
+
+    // 이름과 명령 처리 (말 덩어리가 바뀌어도 이어진다: "희동아" | "손"이 둘로 갈라져 들려도 된다)
+    var nameAt: Date?              // 이름이 들린 시각 (아직 명령으로 쓰지 않음)
+    var settle: DispatchWorkItem?  // 잠깐 기다렸다 할 명령
+    var fallbackAt: Date?          // 이름만/모르는 말로 먼저 반응한 시각. 3초 안에 명령이 이어서 들리면 그 명령을 한다
+    var holdUntil = Date.distantPast   // 이때까지는 새로 듣기를 미룬다
+
+    // 소리 상태
+    var lastBufferAt = CFAbsoluteTimeGetCurrent()   // 마이크 소리가 마지막으로 들어온 시각
+    var lastLoudAt = CFAbsoluteTimeGetCurrent()     // 마지막으로 말소리(주변 소음보다 10dB 이상 큰 소리)가 난 시각
+    var noiseFloor: Float = -60                       // 주변 소음 크기(dB), 천천히 따라간다
+    var lastErrorLog: [Int: Date] = [:]
+    var feeding = false
 
     static let commandWords = ["손", "앉아", "엎드려", "엎드리", "점프", "뛰어", "자자", "잘자", "코자", "산책",
                                "보고싶", "보구싶", "보고파", "예쁘", "이쁘", "착하", "잘했", "귀여", "사랑", "이리와", "와봐"]
@@ -276,21 +305,76 @@ final class Ears {
         }
     }
 
-    private func startEngine() {
+    // MARK: 마이크
+
+    /// 소리 조각의 크기를 재서 말하는 중인지 기록한다 (오디오 스레드에서 불린다)
+    func noteLevel(_ buf: AVAudioPCMBuffer) {
+        guard let ch = buf.floatChannelData?[0], buf.frameLength > 0 else { return }
+        var sum: Float = 0
+        for i in 0..<Int(buf.frameLength) { sum += ch[i] * ch[i] }
+        let db = 10 * log10(max(sum / Float(buf.frameLength), 1e-10))
+        if db < noiseFloor + 6 { noiseFloor = noiseFloor * 0.98 + db * 0.02 }
+        if db > noiseFloor + 10 { lastLoudAt = CFAbsoluteTimeGetCurrent() }
+    }
+
+    /// 마이크를 (다시) 연다. 마이크 장치가 바뀌면 소리 형식도 바뀌어서 처음부터 다시 연결한다.
+    @discardableResult
+    private func openMic() -> Bool {
+        engine.stop()
         let input = engine.inputNode
+        input.removeTap(onBus: 0)
         let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { log("마이크를 찾을 수 없어요"); return false }
         input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
-            self?.request?.append(buf)
+            guard let self else { return }
+            self.lastBufferAt = CFAbsoluteTimeGetCurrent()
+            if !self.feeding { self.noteLevel(buf); self.current?.request.append(buf) }
         }
-        do { try engine.start() } catch { state = "마이크를 켤 수 없어요"; log("마이크 시작 실패: \(error)"); return }
+        engine.prepare()
+        do { try engine.start() } catch { log("마이크 시작 실패: \(error.localizedDescription)"); return false }
+        lastBufferAt = CFAbsoluteTimeGetCurrent()
+        return true
+    }
+
+    private func startEngine() {
+        guard openMic() else { state = "마이크를 켤 수 없어요"; return }
         state = "듣는 중"
         log("듣는 중: \"\(names.first ?? "")\" 하고 불러 주세요")
         restart()
-        // 음성 인식은 한 번에 오래 못 들어서 50초마다 새로 시작한다
-        Timer.scheduledTimer(withTimeInterval: 50, repeats: true) { [weak self] _ in
+        // 마이크 장치가 바뀌면(아이폰 마이크가 붙었다 떨어지거나, 이어폰을 꽂거나) 맥의 녹음 엔진이 멈춘다. 다시 연다.
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             guard let self, !self.paused else { return }
-            self.restart()
+            log("마이크 장치가 바뀌어서 다시 열어요")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.reviveMic() }
         }
+        // 말과 말 사이에 새로 듣기를 시작한다.
+        //  - 이미 다른 말을 들은 상태에서 새 말이 시작되면 앞부분("희동아")을 빠뜨리는 일이 많다.
+        //  - 긴 말(TV, 영상 소리)을 계속 들으면 글자로 바뀌는 게 점점 늦어진다.
+        //  말하는 도중에는 새로 시작하지 않는다 (말이 둘로 쪼개지면 이름을 못 알아듣는다).
+        Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            guard let self, !self.paused, self.state == "듣는 중", let cur = self.current else { return }
+            guard self.settle == nil, Date() > self.holdUntil else { return }   // 명령을 처리하는 중
+            let quiet = CFAbsoluteTimeGetCurrent() - self.lastLoudAt
+            let age = Date().timeIntervalSince(cur.startedAt)
+            if cur.gotResult, quiet > 0.5 { self.restart() }                         // 무언가 들은 뒤 조용해지면
+            else if cur.gotResult, age > 12, quiet > 0.25 { self.restart() }          // 긴 말이 계속될 때: 짧은 틈에
+            else if age > 50, quiet > 0.25 { self.restart("50초") }                   // 한 번에 1분까지만 들을 수 있다
+        }
+        // 지킴이: 마이크 소리가 4초 넘게 안 들어오거나 음성 인식이 꺼져 있으면 다시 켠다
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            guard let self, !self.paused, self.state == "듣는 중" else { return }
+            let silentFor = CFAbsoluteTimeGetCurrent() - self.lastBufferAt
+            if !self.engine.isRunning || silentFor > 4 {
+                log("마이크 소리가 끊겨서 다시 열어요 (\(Int(silentFor))초)")
+                self.reviveMic()
+            } else if self.current == nil {
+                self.restart("인식이 꺼져 있음")
+            }
+        }
+    }
+
+    private func reviveMic() {
+        if openMic() { restart("마이크 다시 열기") } else { log("마이크를 다시 열지 못했어요. 3초 뒤 다시 해 볼게요") }
     }
 
     /// 듣기 잠시 멈추기 / 다시 듣기 (멈추면 마이크도 꺼진다)
@@ -298,63 +382,168 @@ final class Ears {
         guard p != paused, state == "듣는 중" || state == "멈춤" else { return }
         paused = p
         if p {
-            settle?.cancel(); request?.endAudio(); task?.cancel(); run += 1
+            settle?.cancel(); settle = nil
+            current?.request.endAudio(); current?.task?.cancel(); current = nil
             engine.stop()
             state = "멈춤"; log("듣기 멈춤")
         } else {
-            do { try engine.start() } catch { log("마이크 다시 켜기 실패: \(error)") }
             state = "듣는 중"; log("다시 듣는 중")
+            openMic()
             restart()
         }
     }
 
-    func restart() {
+    // MARK: 음성 인식
+
+    /// 음성 인식을 새로 시작한다. 이전 것은 취소하지 않고 마무리만 시켜서, 아직 글자로 못 바꾼 말의 결과도 받는다.
+    func restart(_ why: String = "") {
         guard !paused else { return }
-        request?.endAudio()
-        task?.cancel()
-        run += 1
-        nameReacted = false
-        fired = false
-        guard let recognizer, recognizer.isAvailable else { return }
-        let req = SFSpeechAudioBufferRecognitionRequest()
-        req.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition  // 소리가 맥 밖으로 나가지 않게
-        req.shouldReportPartialResults = true
-        req.contextualStrings = names
-        request = req
-        let thisRun = run
-        task = recognizer.recognitionTask(with: req) { [weak self] result, error in
-            guard let self else { return }
+        // 마무리 중인 것은 하나만 둔다 (여러 개가 쌓이면 음성 인식이 한동안 멈춘다)
+        for f in finishing { f.task?.cancel() }
+        finishing.removeAll()
+        if let old = current {
+            old.request.endAudio()
+            old.task?.finish()
+            finishing.append(old)
+            // 늦은 결과는 보통 1~2초 안에 온다. 2.5초가 지나면 정리한다.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self, weak old] in
+                guard let self, let old, self.finishing.contains(where: { $0 === old }) else { return }
+                old.task?.cancel()
+                self.finishing.removeAll { $0 === old }
+            }
+        }
+        nextId += 1
+        if !why.isEmpty { log("새로 듣기 #\(nextId) (\(why))") }
+        current = nil
+        guard let recognizer, recognizer.isAvailable else { log("음성 인식을 지금 쓸 수 없어요. 잠시 뒤 다시 해 볼게요"); return }
+        let l = Listen(id: nextId)
+        l.request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition  // 소리가 맥 밖으로 나가지 않게
+        l.request.shouldReportPartialResults = true
+        l.request.contextualStrings = names
+        current = l
+        l.task = recognizer.recognitionTask(with: l.request) { [weak self, weak l] result, error in
             DispatchQueue.main.async {
-                guard self.run == thisRun else { return }
-                if let result { self.heard(result.transcriptions.prefix(3).map(\.formattedString)) }
-                if error != nil || result?.isFinal == true { self.restart() }
+                guard let self, let l else { return }
+                if let result {
+                    if !l.gotResult {
+                        l.gotResult = true
+                        if Date().timeIntervalSince(l.startedAt) > 8 {
+                            log(String(format: "  첫 결과 #%d (시작 뒤 %.1f초)", l.id, Date().timeIntervalSince(l.startedAt)))
+                        }
+                    }
+                    self.heard(l, result.transcriptions.prefix(3).map(\.formattedString))
+                }
+                if let e = error as NSError?, e.code != 1110, e.code != 216, e.code != 301,
+                   Date().timeIntervalSince(self.lastErrorLog[e.code] ?? .distantPast) > 60 {
+                    // 1110(아무 말 없음)·216·301(취소)은 늘 생기니 기록하지 않는다. 같은 오류는 1분에 한 번만.
+                    self.lastErrorLog[e.code] = Date()
+                    log("음성 인식 오류 (\(e.domain) \(e.code): \(e.localizedDescription))")
+                }
+                if error != nil || result?.isFinal == true {
+                    self.finishing.removeAll { $0 === l }
+                    if self.current === l { self.restart() }
+                }
             }
         }
     }
 
     /// 지금까지 들린 말(바뀌는 중인 추측들). 이름이 들어 있으면 반응한다.
-    func heard(_ alts: [String]) {
-        if let best = alts.first, !best.isEmpty { lastHeard = best }
-        guard !fired, !paused else { return }
+    ///
+    /// 말은 조금씩 늦게 글자로 바뀐다. "희동아 보고 싶어"가 한동안 "희동아 보고"로만 보이기도 한다.
+    ///  - 명령어가 다 들렸으면 바로(0.15초) 한다.
+    ///  - 이름만 들렸거나 모르는 말이면 1.3초 더 기다린다.
+    ///  - 그래도 먼저 반응(갸웃·반기기)했는데 3초 안에 명령어가 이어서 들리면 그 명령을 한다.
+    func heard(_ l: Listen, _ alts: [String]) {
+        guard let best = alts.first, !best.isEmpty else { return }
+        if best != l.lastBest {
+            l.lastBest = best
+            l.lastChangeAt = Date()
+            lastHeard = best
+            log("  들림\(l === current ? "" : "(앞)"): \(alts.prefix(3).joined(separator: " / "))")
+        }
+        guard !paused else { return }
+        func compact(_ t: String) -> String { t.replacingOccurrences(of: " ", with: "") }
+        func isCommand(_ t: String) -> Bool { let c = compact(t); return Self.commandWords.contains { c.contains($0) } }
+
+        // 1) 이름이 들어 있는 후보에서 이름 뒤의 말
+        var nameRest: String?
         for text in alts {
             guard let r = names.compactMap({ text.range(of: $0) }).min(by: { $0.lowerBound < $1.lowerBound }) else { continue }
             var rest = String(text[r.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?~"))
             if let f = rest.first, "아야이가".contains(f) { rest.removeFirst() }  // "희동아"의 "아"
-            rest = rest.trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?~"))
-            if !nameReacted { nameReacted = true; log("이름 들림"); pet.heardName() }
-            let compact = rest.replacingOccurrences(of: " ", with: "")
-            let known = Self.commandWords.contains { compact.contains($0) }
-            settle?.cancel()
-            let fire = DispatchWorkItem { [weak self] in
-                guard let self, !self.fired else { return }
-                self.fired = true
-                self.pet.command(rest)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.restart() }
-            }
-            settle = fire
-            // 명령어가 이미 들렸으면 바로, 아니면 말이 끝나길 0.9초 기다린다
-            DispatchQueue.main.asyncAfter(deadline: .now() + (known ? 0.15 : 0.9), execute: fire)
+            nameRest = rest.trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?~"))
+            break
+        }
+        // 2) 명령어: 이름 뒤 말에서 먼저 찾고, 없으면 다른 후보에서 찾는다.
+        //    후보끼리 이름과 명령이 갈라져 나오기도 한다 (예: "이동아" / "산책 가자").
+        let command: String? = (nameRest.map(isCommand) ?? false) ? nameRest : alts.first(where: isCommand)
+
+        // 먼저 갸웃·반기기를 했는데 곧이어 진짜 명령이 들렸다 ("보고" → "보고 싶어", "희동아" … "점프")
+        if let c = command, let f = fallbackAt, Date().timeIntervalSince(f) < 3 {
+            fallbackAt = nil
+            l.used = true
+            log("이어서 들림: \(compact(c))")
+            pet.command(c)
+            holdUntil = Date().addingTimeInterval(0.5)
             return
+        }
+        if l.used { return }
+
+        if nameRest != nil, !l.nameSeen {
+            l.nameSeen = true
+            if nameAt == nil || Date().timeIntervalSince(nameAt!) > 3 { log("이름 들림"); pet.heardName() }
+            nameAt = Date()
+        }
+        // 이 말에서 이름이 들렸거나, 바로 앞(3초 안)에 이름이 들렸고 이번 말에 명령이 있으면 움직인다
+        let nameRecent = nameAt.map { Date().timeIntervalSince($0) < 3 } ?? false
+        guard l.nameSeen || (nameRecent && command != nil) else { return }
+
+        let said = command ?? nameRest ?? ""
+        let known = command != nil
+        settle?.cancel()
+        let fire = DispatchWorkItem { [weak self, weak l] in
+            guard let self, let l, !l.used else { return }
+            self.settle = nil
+            l.used = true
+            self.nameAt = nil
+            self.pet.command(said)
+            if known {
+                self.holdUntil = Date().addingTimeInterval(0.5)
+            } else {
+                // 말이 아직 덜 들렸을 수 있으니 3초 동안 이어지는 명령을 기다린다
+                self.fallbackAt = Date()
+                self.holdUntil = Date().addingTimeInterval(3)
+            }
+        }
+        settle = fire
+        // 명령어가 들렸으면 바로, 이름만이거나 모르는 말이면 1.3초 더 기다린다
+        DispatchQueue.main.asyncAfter(deadline: .now() + (known ? 0.15 : 1.3), execute: fire)
+    }
+
+    // MARK: 시험용 — 녹음 파일을 마이크 대신 넣는다 (PETVOICE_DEV=1 일 때만)
+    func feed(_ path: String) {
+        guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) else { log("(시험) 파일을 못 열어요: \(path)"); return }
+        let fmt = engine.inputNode.outputFormat(forBus: 0)
+        guard let conv = AVAudioConverter(from: file.processingFormat, to: fmt) else { log("(시험) 형식 변환 불가"); return }
+        log("(시험) 파일 넣기: \((path as NSString).lastPathComponent)")
+        feeding = true
+        DispatchQueue.global().async {
+            let chunk: AVAudioFrameCount = 4800   // 0.1초씩, 실제 말하는 속도로
+            while true {
+                guard let inBuf = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
+                                                   frameCapacity: AVAudioFrameCount(Double(chunk) * file.processingFormat.sampleRate / fmt.sampleRate) + 1),
+                      (try? file.read(into: inBuf)) != nil, inBuf.frameLength > 0,
+                      let out = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunk + 64) else { break }
+                var given = false
+                conv.convert(to: out, error: nil) { _, status in
+                    if given { status.pointee = .noDataNow; return nil }
+                    given = true; status.pointee = .haveData; return inBuf
+                }
+                self.noteLevel(out)
+                self.current?.request.append(out)
+                Thread.sleep(forTimeInterval: Double(out.frameLength) / fmt.sampleRate)
+            }
+            DispatchQueue.main.async { self.feeding = false }
         }
     }
 }
@@ -453,6 +642,9 @@ ears.start()
 if ProcessInfo.processInfo.environment["PETVOICE_DEV"] == "1" {
     DistributedNotificationCenter.default().addObserver(forName: .init("petvoice.say"), object: nil, queue: .main) { n in
         if let s = n.object as? String { log("(시험) \(s)"); pet.command(s) }
+    }
+    DistributedNotificationCenter.default().addObserver(forName: .init("petvoice.feed"), object: nil, queue: .main) { n in
+        if let path = n.object as? String { ears.feed(path) }
     }
     log("시험 모드")
 }

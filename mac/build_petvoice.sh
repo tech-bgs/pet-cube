@@ -37,7 +37,39 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
-codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+# 서명: 늘 같은 서명을 써야 다시 만들어도 마이크·음성 인식 허락을 또 묻지 않는다.
+# 이 맥에서만 쓰는 서명을 PetVoice 전용 키체인에 한 번 만들어 둔다 (내 로그인 키체인은 건드리지 않는다).
+SIGN_DIR="$HOME/Library/Application Support/PetVoice"
+KC="$SIGN_DIR/signing.keychain-db"
+ID="PetVoice Local Signing"
+if [ ! -f "$KC" ] || ! security find-certificate -c "$ID" "$KC" >/dev/null 2>&1; then
+  mkdir -p "$SIGN_DIR"; chmod 700 "$SIGN_DIR"
+  rm -f "$KC"
+  openssl rand -hex 16 > "$SIGN_DIR/signing.pw"; chmod 600 "$SIGN_DIR/signing.pw"
+  PW=$(cat "$SIGN_DIR/signing.pw")
+  security create-keychain -p "$PW" "$KC" >/dev/null
+  security set-keychain-settings "$KC"   # 저절로 잠기지 않게
+  T=$(mktemp -d)
+  /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=$ID" \
+    -keyout "$T/key.pem" -out "$T/cert.pem" \
+    -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=critical,codeSigning" 2>/dev/null
+  /usr/bin/openssl pkcs12 -export -inkey "$T/key.pem" -in "$T/cert.pem" -out "$T/id.p12" -passout "pass:$PW" 2>/dev/null
+  security import "$T/id.p12" -k "$KC" -P "$PW" -T /usr/bin/codesign >/dev/null
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PW" "$KC" >/dev/null 2>&1
+  rm -rf "$T"
+fi
+security unlock-keychain -p "$(cat "$SIGN_DIR/signing.pw")" "$KC"
+HASH=$(security find-identity -p codesigning "$KC" | awk -v id="$ID" '$0 ~ id {print $2; exit}')
+# 서명하는 동안만 PetVoice 키체인을 찾는 목록에 넣고, 끝나면 원래대로 돌려놓는다
+OLD_KCS=("${(@f)$(security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')}")
+security list-keychains -d user -s "${OLD_KCS[@]}" "$KC"
+SIGNED=0
+[ -n "$HASH" ] && codesign --force --sign "$HASH" "$APP" 2>/dev/null && SIGNED=1
+security list-keychains -d user -s "${OLD_KCS[@]}"
+if [ $SIGNED = 0 ]; then
+  echo "(고정 서명 실패 → 임시 서명. 다시 만들 때마다 허락을 또 물을 수 있어요)"
+  codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+fi
 
 # 켜져 있으면 끄고, 응용 프로그램 폴더에 넣는다 (못 쓰면 내 응용 프로그램 폴더).
 pkill -x PetVoice 2>/dev/null && sleep 1 || true
