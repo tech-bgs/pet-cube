@@ -6,17 +6,21 @@
 //  - 조용하면 앉고, 더 조용하면 눕는다. 앉거나 누워 있을 때 부르면 먼저 일어난다.
 //  - 산책·보고 싶어는 맥 화면에 아이를 띄운다(PetShow).
 //
-// 설정: 앱 옆의 petvoice.json (없으면 기본값)
+// 메뉴 막대의 🐾 아이콘에서 상태 보기, 듣기 멈추기, 시험, 로그인할 때 켜기, 끄기를 할 수 있다.
+// 기록: ~/Library/Logs/PetVoice.log
+//
+// 설정: petvoice.json — 만들 때 앱 안에 같이 넣는다 (앱 옆에 있으면 그게 먼저)
 //   { "names": ["희동", "히동", "이동아"],   ← 이름과, 자주 잘못 알아듣는 비슷한 말
 //     "media": "/Users/나/pet-cube/mac",    ← PetShow, walk_alpha.mov, greet_alpha.mov 가 있는 폴더
 //     "sitAfter": 40, "sleepAfter": 120 }    ← 조용하면 앉기·잠들기까지 걸리는 초
 //
-// 만들기·실행: ./build_petvoice.sh  → PetVoice.app 이 생기고 켜진다
+// 만들기·실행: ./build_petvoice.sh  → 응용 프로그램 폴더에 PetVoice 가 설치되고 켜진다
 // 주의: 모니펫 앱과 동시에 켜지 마세요 (보드 연결을 서로 차지해요).
 
 import AppKit
 import AVFoundation
 import Speech
+import ServiceManagement
 
 // MARK: 설정
 
@@ -29,8 +33,9 @@ struct Config: Decodable {
 
 func loadConfig() -> Config {
     let appDir = Bundle.main.bundleURL.deletingLastPathComponent()
-    for dir in [appDir, URL(fileURLWithPath: FileManager.default.currentDirectoryPath)] {
-        let url = dir.appendingPathComponent("petvoice.json")
+    var places = [appDir.appendingPathComponent("petvoice.json")]
+    if let inside = Bundle.main.url(forResource: "petvoice", withExtension: "json") { places.append(inside) }
+    for url in places {
         if let data = try? Data(contentsOf: url), let c = try? JSONDecoder().decode(Config.self, from: data) {
             log("설정 읽음: \(url.path)")
             return c
@@ -39,23 +44,32 @@ func loadConfig() -> Config {
     return Config()
 }
 
+let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/PetVoice.log")
+
 func log(_ s: String) {
     let t = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-    print("[\(t)] \(s)")
+    let line = "[\(t)] \(s)\n"
+    print(line, terminator: "")
     fflush(stdout)
+    if let h = try? FileHandle(forWritingTo: logURL) {
+        h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
+    } else {
+        try? line.write(to: logURL, atomically: true, encoding: .utf8)
+    }
 }
 
 // MARK: 보드 연결 (USB 시리얼)
 
 final class Board {
     private var fd: Int32 = -1
+    private(set) var port: String?   // 연결된 포트 (메뉴에 보여 준다)
 
     func send(_ line: String) {
         if fd < 0 { connect() }
         guard fd >= 0 else { log("보드가 연결돼 있지 않아요"); return }
         let bytes = Array((line + "\n").utf8)
         if bytes.withUnsafeBufferPointer({ Darwin.write(fd, $0.baseAddress, $0.count) }) < 0 {
-            close(fd); fd = -1
+            close(fd); fd = -1; port = nil
             connect()
             if fd >= 0 { _ = bytes.withUnsafeBufferPointer { Darwin.write(fd, $0.baseAddress, $0.count) } }
         }
@@ -74,6 +88,7 @@ final class Board {
         cfsetspeed(&t, speed_t(B115200))
         tcsetattr(f, TCSANOW, &t)
         fd = f
+        self.port = port
         log("보드 연결: /dev/\(port)")
     }
 }
@@ -231,6 +246,10 @@ final class Ears {
     var nameReacted = false
     var fired = false           // 이번 말에서 이미 실행했으면 같은 말로 다시 실행하지 않는다
     var settle: DispatchWorkItem?
+    var state = "준비 중…" { didSet { onChange?() } }   // 메뉴에 보여 줄 상태
+    var lastHeard = ""                                   // 마지막에 알아들은 말 (이름을 잘 못 알아들을 때 보기)
+    var paused = false
+    var onChange: (() -> Void)?
 
     static let commandWords = ["손", "앉아", "엎드려", "엎드리", "점프", "뛰어", "자자", "잘자", "코자", "산책",
                                "보고싶", "보구싶", "보고파", "예쁘", "이쁘", "착하", "잘했", "귀여", "사랑", "이리와", "와봐"]
@@ -243,10 +262,13 @@ final class Ears {
     func start() {
         SFSpeechRecognizer.requestAuthorization { auth in
             DispatchQueue.main.async {
-                guard auth == .authorized else { log("음성 인식 권한이 없어요 (시스템 설정 → 개인정보 보호 → 음성 인식)"); return }
+                guard auth == .authorized else {
+                    self.state = "음성 인식 허락이 필요해요"
+                    log("음성 인식 권한이 없어요 (시스템 설정 → 개인정보 보호 → 음성 인식)"); return
+                }
                 AVCaptureDevice.requestAccess(for: .audio) { ok in
                     DispatchQueue.main.async {
-                        guard ok else { log("마이크 권한이 없어요"); return }
+                        guard ok else { self.state = "마이크 허락이 필요해요"; log("마이크 권한이 없어요"); return }
                         self.startEngine()
                     }
                 }
@@ -260,14 +282,34 @@ final class Ears {
         input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buf, _ in
             self?.request?.append(buf)
         }
-        do { try engine.start() } catch { log("마이크 시작 실패: \(error)"); return }
+        do { try engine.start() } catch { state = "마이크를 켤 수 없어요"; log("마이크 시작 실패: \(error)"); return }
+        state = "듣는 중"
         log("듣는 중: \"\(names.first ?? "")\" 하고 불러 주세요")
         restart()
         // 음성 인식은 한 번에 오래 못 들어서 50초마다 새로 시작한다
-        Timer.scheduledTimer(withTimeInterval: 50, repeats: true) { [weak self] _ in self?.restart() }
+        Timer.scheduledTimer(withTimeInterval: 50, repeats: true) { [weak self] _ in
+            guard let self, !self.paused else { return }
+            self.restart()
+        }
+    }
+
+    /// 듣기 잠시 멈추기 / 다시 듣기 (멈추면 마이크도 꺼진다)
+    func setPaused(_ p: Bool) {
+        guard p != paused, state == "듣는 중" || state == "멈춤" else { return }
+        paused = p
+        if p {
+            settle?.cancel(); request?.endAudio(); task?.cancel(); run += 1
+            engine.stop()
+            state = "멈춤"; log("듣기 멈춤")
+        } else {
+            do { try engine.start() } catch { log("마이크 다시 켜기 실패: \(error)") }
+            state = "듣는 중"; log("다시 듣는 중")
+            restart()
+        }
     }
 
     func restart() {
+        guard !paused else { return }
         request?.endAudio()
         task?.cancel()
         run += 1
@@ -292,7 +334,8 @@ final class Ears {
 
     /// 지금까지 들린 말(바뀌는 중인 추측들). 이름이 들어 있으면 반응한다.
     func heard(_ alts: [String]) {
-        guard !fired else { return }
+        if let best = alts.first, !best.isEmpty { lastHeard = best }
+        guard !fired, !paused else { return }
         for text in alts {
             guard let r = names.compactMap({ text.range(of: $0) }).min(by: { $0.lowerBound < $1.lowerBound }) else { continue }
             var rest = String(text[r.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?~"))
@@ -316,6 +359,85 @@ final class Ears {
     }
 }
 
+// MARK: 메뉴 막대 (🐾 아이콘)
+
+final class MenuBar: NSObject, NSMenuDelegate {
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    let pet: Pet, ears: Ears, name: String
+
+    init(pet: Pet, ears: Ears, name: String) {
+        self.pet = pet; self.ears = ears; self.name = name
+        super.init()
+        item.button?.image = NSImage(systemSymbolName: "pawprint.fill", accessibilityDescription: "PetVoice")
+        item.button?.toolTip = "PetVoice"
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
+    }
+
+    /// 멈췄거나 허락이 없으면 아이콘을 흐리게
+    func refreshIcon() { item.button?.appearsDisabled = ears.state != "듣는 중" }
+
+    // 메뉴를 열 때마다 지금 상태로 다시 만든다
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let listening = ears.state == "듣는 중"
+        menu.addItem(label(listening ? "듣는 중 · \"\(name)아\" 하고 불러 주세요" : ears.state))
+        menu.addItem(label(pet.board.port != nil ? "보드 연결됨" : "보드 연결 안 됨 · USB 선을 확인해 주세요"))
+        if !ears.lastHeard.isEmpty { menu.addItem(label("마지막에 들은 말: \(ears.lastHeard.prefix(28))")) }
+        if ears.state.contains("허락") {
+            menu.addItem(action("허락하러 가기…", #selector(openPrivacy)))
+        }
+        menu.addItem(.separator())
+        if listening || ears.paused {
+            menu.addItem(action(ears.paused ? "다시 듣기" : "듣기 잠시 멈추기", #selector(togglePause)))
+        }
+        let test = NSMenuItem(title: "시험해 보기", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        for (title, said) in [("손", "손"), ("앉아", "앉아"), ("점프", "점프"), ("반기기", "예쁘다"),
+                              ("자자", "자자"), ("산책 가자", "산책 가자"), ("보고 싶어", "보고 싶어")] {
+            let m = action(title, #selector(tryCommand(_:)))
+            m.representedObject = said
+            sub.addItem(m)
+        }
+        test.submenu = sub
+        menu.addItem(test)
+        menu.addItem(.separator())
+        let login = action("로그인할 때 켜기", #selector(toggleLogin))
+        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.addItem(login)
+        menu.addItem(action("기록 보기", #selector(openLog)))
+        menu.addItem(.separator())
+        menu.addItem(action("PetVoice 끄기", #selector(quit), key: "q"))
+    }
+
+    private func label(_ t: String) -> NSMenuItem {
+        let m = NSMenuItem(title: t, action: nil, keyEquivalent: ""); m.isEnabled = false; return m
+    }
+    private func action(_ t: String, _ sel: Selector, key: String = "") -> NSMenuItem {
+        let m = NSMenuItem(title: t, action: sel, keyEquivalent: key); m.target = self; return m
+    }
+
+    @objc func togglePause() { ears.setPaused(!ears.paused) }
+    @objc func tryCommand(_ sender: NSMenuItem) {
+        guard let said = sender.representedObject as? String else { return }
+        log("(메뉴 시험) \(said)")
+        pet.command(said)
+    }
+    @objc func toggleLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister(); log("로그인할 때 켜기: 끔") }
+            else { try SMAppService.mainApp.register(); log("로그인할 때 켜기: 켬") }
+        } catch { log("로그인할 때 켜기 바꾸기 실패: \(error.localizedDescription)") }
+    }
+    @objc func openLog() { NSWorkspace.shared.open(logURL) }
+    @objc func openPrivacy() {
+        let pane = ears.state.contains("마이크") ? "Privacy_Microphone" : "Privacy_SpeechRecognition"
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!)
+    }
+    @objc func quit() { log("PetVoice 끔"); NSApp.terminate(nil) }
+}
+
 // MARK: 시작
 
 let app = NSApplication.shared
@@ -323,6 +445,8 @@ app.setActivationPolicy(.accessory)
 let cfg = loadConfig()
 let pet = Pet(cfg: cfg)
 let ears = Ears(pet: pet, names: cfg.names)
+let menuBar = MenuBar(pet: pet, ears: ears, name: cfg.names.first ?? "")
+ears.onChange = { menuBar.refreshIcon() }
 ears.start()
 
 // 시험용: PETVOICE_DEV=1 로 켜면, 알림 "petvoice.say"로 보낸 글자를 이름 뒤에 한 말처럼 처리한다.

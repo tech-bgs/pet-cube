@@ -70,8 +70,12 @@ mac/
    # walk_cycle.mov 를 10번 이어 붙여 mac/walk_alpha.mov 로 (짧으면 반복할 때 미끄러져 보여요)
    mac/make_alpha.sh clips/greet_front.mp4 mac/greet_alpha.mov 960
    ```
-6. **음성 앱 켜기:** `mac/build_petvoice.sh` → `mac/petvoice.json`에 이름을 넣고 → `open mac/PetVoice.app`
-   - 처음에 마이크·음성 인식 허락 창이 떠요. '허용'을 눌러 주세요.
+6. **음성 앱 설치:** `mac/petvoice.json`의 `names`에 이름을 넣고 → `mac/build_petvoice.sh`
+   - **응용 프로그램 폴더에 PetVoice가 설치되고 켜져요.** Dock에는 안 나오고, **화면 맨 위 메뉴 막대에 🐾 아이콘**이 생겨요.
+   - 🐾 메뉴: 지금 상태(듣는 중 · 보드 연결), 마지막에 들은 말, 듣기 잠시 멈추기, 시험해 보기(손·산책 가자·보고 싶어…), 로그인할 때 켜기, 기록 보기, 끄기.
+   - 껐다가 다시 켤 때: Spotlight(⌘ 스페이스)에서 `PetVoice`를 찾아 열어요.
+   - 처음에 마이크·음성 인식 허락 창이 떠요. '허용'을 눌러 주세요. 이름을 바꿔 다시 만들면 한 번 더 물어볼 수 있어요.
+   - 기록: `~/Library/Logs/PetVoice.log`
    - 모니펫 앱과 동시에 켜지 마세요 (보드 연결을 서로 차지해요).
 
 ## 보드 신호
